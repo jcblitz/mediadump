@@ -7,10 +7,11 @@
   const MAX_TILE = 420;
   const HEIC_EXTS = new Set([".heic", ".heif"]);
   const SORTS = new Set(["newest", "oldest", "name"]);
+  const KINDS = new Set(["all", "image", "video"]);
 
   const $ = (id) => document.getElementById(id);
   const els = {
-    search: $("search"), sort: $("sort"), zoom: $("zoom"),
+    search: $("search"), filter: $("filter"), sort: $("sort"), zoom: $("zoom"),
     rescan: $("rescan"), rebuild: $("rebuild"),
     count: $("count"), status: $("status"), barFill: $("bar-fill"), statusText: $("status-text"),
     grid: $("grid"), empty: $("empty"),
@@ -36,11 +37,13 @@
   const text = (n) => Number(n).toLocaleString();
 
   const savedSort = store.get("qiv.sort", "newest");
+  const savedKind = store.get("qiv.kind", "all");
   const state = {
     items: [],
     total: 0,
     q: "",
     sort: SORTS.has(savedSort) ? savedSort : "newest",
+    kind: KINDS.has(savedKind) ? savedKind : "all",
     tile: clamp(Number(store.get("qiv.tile", "180")) || 180, MIN_TILE, MAX_TILE),
     cols: 1,
     tileSize: 180,
@@ -201,7 +204,7 @@
     if (loadAbort) loadAbort.abort();
     const controller = new AbortController();
     loadAbort = controller;
-    const params = new URLSearchParams({ q: state.q, sort: state.sort });
+    const params = new URLSearchParams({ q: state.q, sort: state.sort, kind: state.kind });
     let data;
     try {
       const res = await fetch(`/api/items?${params}`, { signal: controller.signal });
@@ -228,7 +231,7 @@
   }
 
   function updateCount() {
-    els.count.textContent = state.q
+    els.count.textContent = state.q || state.kind !== "all"
       ? `${text(state.items.length)} of ${text(state.total)}`
       : `${text(state.total)} items`;
   }
@@ -239,10 +242,15 @@
       return;
     }
     els.empty.hidden = false;
+    const noun = state.kind === "video" ? "videos" : "images";
     if (state.q) {
-      els.empty.textContent = `No filenames match “${state.q}”.`;
+      els.empty.textContent = state.kind === "all"
+        ? `No filenames match “${state.q}”.`
+        : `No ${noun} match “${state.q}”.`;
     } else if (state.statusBusy && state.statusJob === "scan") {
       els.empty.textContent = "Scanning your library…";
+    } else if (state.kind !== "all") {
+      els.empty.textContent = `No ${noun} found in ${state.root || "this folder"}.`;
     } else {
       els.empty.textContent = `No photos or videos found in ${state.root || "this folder"}.`;
     }
@@ -435,6 +443,7 @@
     els.zoom.max = String(MAX_TILE);
     els.zoom.value = String(state.tile);
     els.sort.value = state.sort;
+    els.filter.value = state.kind;
     els.grid.appendChild(windowEl);
 
     els.search.addEventListener("input", () => {
@@ -445,6 +454,12 @@
         state.q = q;
         loadItems({ resetScroll: true });
       }, 180);
+    });
+
+    els.filter.addEventListener("change", () => {
+      state.kind = KINDS.has(els.filter.value) ? els.filter.value : "all";
+      store.set("qiv.kind", state.kind);
+      loadItems({ resetScroll: true });
     });
 
     els.sort.addEventListener("change", () => {

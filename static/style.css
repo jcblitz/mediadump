@@ -69,7 +69,8 @@ body.no-scroll { overflow: hidden; }
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.25);
 }
-.sort {
+.sort,
+.filter {
   padding: 7px 8px;
   border-radius: 8px;
   border: 1px solid var(--border);

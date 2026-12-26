@@ -159,6 +159,55 @@ class LibraryTest(unittest.TestCase):
                                          "newest.jpg", "oldest.jpg"])
         self.assertEqual(order("bogus"), order("newest"))
 
+    def test_query_kind_filter(self):
+        make_image(self.root / "a.jpg")
+        make_image(self.root / "b.png")
+        make_gif(self.root / "d.gif")
+        make_webp(self.root / "e.webp")
+        make_video(self.root / "c.mp4")
+        make_video(self.root / "f.mov")
+        self.lib.scan()
+
+        images = self.lib.query(kind="image")
+        self.assertEqual({i["name"] for i in images}, {"a.jpg", "b.png", "d.gif", "e.webp"})
+        self.assertTrue(all(i["kind"] == "image" for i in images))
+        videos = self.lib.query(kind="video")
+        self.assertEqual({i["name"] for i in videos}, {"c.mp4", "f.mov"})
+        self.assertTrue(all(i["kind"] == "video" for i in videos))
+        every = {"a.jpg", "b.png", "c.mp4", "d.gif", "e.webp", "f.mov"}
+        self.assertEqual({i["name"] for i in self.lib.query(kind="all")}, every)
+        self.assertEqual({i["name"] for i in self.lib.query()}, every)
+
+    def test_query_kind_invalid_falls_back_to_all(self):
+        make_image(self.root / "a.jpg")
+        make_video(self.root / "c.mp4")
+        self.lib.scan()
+        for kind in ["", "bogus", "IMAGE", "Video", "images", "video "]:
+            names = {i["name"] for i in self.lib.query(kind=kind)}
+            self.assertEqual(names, {"a.jpg", "c.mp4"}, repr(kind))
+
+    def test_query_kind_combines_with_search_and_sort(self):
+        for name, ts in [("cat-old.jpg", 1700000100), ("cat-new.jpg", 1700000200),
+                         ("dog.jpg", 1700000050)]:
+            img = make_image(self.root / name)
+            os.utime(img, (ts, ts))
+        make_video(self.root / "cat-clip.mp4")
+        self.lib.scan()
+
+        def names(**kwargs):
+            return [i["name"] for i in self.lib.query(**kwargs)]
+
+        self.assertEqual(names(q="cat", kind="image", sort="oldest"),
+                         ["cat-old.jpg", "cat-new.jpg"])
+        self.assertEqual(names(q="cat", kind="image", sort="newest"),
+                         ["cat-new.jpg", "cat-old.jpg"])
+        self.assertEqual(names(q="cat", kind="image", sort="name"),
+                         ["cat-new.jpg", "cat-old.jpg"])
+        self.assertEqual(names(q="cat", kind="video"), ["cat-clip.mp4"])
+        self.assertEqual(names(q="dog", kind="video"), [])
+        self.assertEqual(names(q="cat", sort="name"),
+                         ["cat-clip.mp4", "cat-new.jpg", "cat-old.jpg"])
+
     def test_broken_image_is_still_indexed(self):
         bad = self.root / "broken.jpg"
         bad.write_bytes(b"not really a jpeg")

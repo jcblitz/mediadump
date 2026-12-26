@@ -189,7 +189,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/items":
             q = (query.get("q") or [""])[0]
             sort = (query.get("sort") or ["newest"])[0]
-            self._send_json({"items": self.app.library.query(q, sort),
+            kind = (query.get("kind") or ["all"])[0]
+            self._send_json({"items": self.app.library.query(q, sort, kind),
                              "total": self.app.library.count()})
         elif path.startswith("/api/thumb/"):
             self._serve_generated(path[len("/api/thumb/"):], preview=False)
@@ -311,6 +312,12 @@ class ViewerHTTPServer(ThreadingHTTPServer):
     def __init__(self, address, app: App):
         self.app = app
         super().__init__(address, Handler)
+
+    def handle_error(self, request, client_address):
+        # Browsers reset idle keep-alive and aborted media connections; not a server error.
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def make_server(root: Path, cache_dir: Path, port: int = 8765,

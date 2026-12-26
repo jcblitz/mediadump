@@ -12,6 +12,11 @@
   <div class="topbar-row">
     <div class="brand">quick-imageview <span id="count" class="count"></span></div>
     <input id="search" class="search" type="search" placeholder="Search filenames" aria-label="Search filenames" autocomplete="off" spellcheck="false">
+    <select id="filter" class="filter" aria-label="Show">
+      <option value="all">Everything</option>
+      <option value="image">Images only</option>
+      <option value="video">Videos only</option>
+    </select>
     <select id="sort" class="sort" aria-label="Sort order">
       <option value="newest">Newest first</option>
       <option value="oldest">Oldest first</option>

@@ -1,7 +1,13 @@
+import contextlib
+import io
 import json
+import re
 import shutil
+import socket
+import struct
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -113,6 +119,91 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([i["taken_at"] for i in oldest],
                          sorted(i["taken_at"] for i in oldest))
 
+    def test_items_kind_filter(self):
+        images = self.items(kind="image")
+        self.assertEqual(sorted(i["name"] for i in images["items"]),
+                         ["one.jpg", "three.jpg", "two.png"])
+        self.assertTrue(all(i["kind"] == "image" for i in images["items"]))
+        self.assertEqual(images["total"], 4)
+
+        videos = self.items(kind="video")
+        self.assertEqual([i["name"] for i in videos["items"]], ["clip.mp4"])
+        self.assertEqual(videos["items"][0]["kind"], "video")
+        self.assertEqual(videos["total"], 4)
+
+        for params in ({"kind": "all"}, {}):
+            data = self.items(**params)
+            self.assertEqual(len(data["items"]), 4, params)
+            self.assertEqual(data["total"], 4, params)
+        self.assertEqual(self.json_get("/api/status")["item_count"], 4)
+
+    def test_items_kind_filter_combines_with_search_and_sort(self):
+        data = self.items(kind="image", q="three")
+        self.assertEqual([i["name"] for i in data["items"]], ["three.jpg"])
+        self.assertEqual(data["total"], 4)
+
+        data = self.items(kind="video", q="three")
+        self.assertEqual(data["items"], [])
+        self.assertEqual(data["total"], 4)
+
+        data = self.items(kind="video", q="clip")
+        self.assertEqual([i["name"] for i in data["items"]], ["clip.mp4"])
+        self.assertEqual(data["total"], 4)
+
+        data = self.items(kind="image", sort="name")
+        self.assertEqual([i["name"] for i in data["items"]],
+                         ["one.jpg", "three.jpg", "two.png"])
+
+        newest = self.items(kind="image", sort="newest")["items"]
+        self.assertEqual(len(newest), 3)
+        self.assertTrue(all(i["kind"] == "image" for i in newest))
+        self.assertEqual([i["taken_at"] for i in newest],
+                         sorted((i["taken_at"] for i in newest), reverse=True))
+
+        oldest = self.items(kind="image", sort="oldest")["items"]
+        self.assertEqual({i["name"] for i in oldest}, {"one.jpg", "three.jpg", "two.png"})
+        self.assertEqual([i["taken_at"] for i in oldest],
+                         sorted(i["taken_at"] for i in oldest))
+
+    def test_items_kind_invalid_falls_back_to_all(self):
+        for kind in ["bogus", "IMAGE", "Video", "photos", "video,image", "0"]:
+            data = self.items(kind=kind)
+            self.assertEqual(len(data["items"]), 4, kind)
+            self.assertEqual(data["total"], 4, kind)
+        status, _, body = self.get("/api/items?kind=")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(len(data["items"]), 4)
+        self.assertEqual(data["total"], 4)
+
+    def test_items_kind_empty_result_keeps_total(self):
+        (self.root / "clip.mp4").unlink()
+        self.rescan()
+        data = self.items(kind="video")
+        self.assertEqual(data["items"], [])
+        self.assertEqual(data["total"], 3)
+        data = self.items(kind="video", q="clip")
+        self.assertEqual(data["items"], [])
+        self.assertEqual(data["total"], 3)
+        data = self.items(kind="image")
+        self.assertEqual(sorted(i["name"] for i in data["items"]),
+                         ["one.jpg", "three.jpg", "two.png"])
+        self.assertEqual(data["total"], 3)
+
+    def test_kind_filter_reflects_rescan(self):
+        make_video(self.root / "second.mov", seconds=1.0)
+        self.rescan()
+        data = self.items(kind="video")
+        self.assertEqual(sorted(i["name"] for i in data["items"]),
+                         ["clip.mp4", "second.mov"])
+        self.assertTrue(all(i["kind"] == "video" for i in data["items"]))
+        self.assertEqual(data["total"], 5)
+        data = self.items(kind="image")
+        self.assertEqual(sorted(i["name"] for i in data["items"]),
+                         ["one.jpg", "three.jpg", "two.png"])
+        self.assertEqual(data["total"], 5)
+        self.assertEqual(self.json_get("/api/status")["item_count"], 5)
+
     # ---- thumbnails & previews -----------------------------------------
 
     def test_thumb_endpoint(self):
@@ -222,6 +313,18 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(status, 200, path)
             self.assertIn(marker, body, path)
 
+    def test_static_filter_control(self):
+        status, _, body = self.get("/")
+        self.assertEqual(status, 200)
+        html = body.decode("utf-8")
+        select = re.search(r'<select\b[^>]*\bid="filter"[^>]*>(.*?)</select>', html, re.S)
+        self.assertIsNotNone(select)
+        self.assertIn('aria-label="Show"', select.group(0))
+        options = re.findall(r'<option\b[^>]*\bvalue="([^"]+)"[^>]*>([^<]+)</option>',
+                             select.group(1))
+        self.assertEqual(options, [("all", "Everything"), ("image", "Images only"),
+                                   ("video", "Videos only")])
+
     # ---- status & jobs --------------------------------------------------
 
     def test_status_fields(self):
@@ -294,6 +397,53 @@ class ServerTest(unittest.TestCase):
     def test_unknown_routes(self):
         self.assertEqual(self.get("/nope")[0], 404)
         self.assertEqual(self.post("/api/nope")[0], 404)
+
+    # ---- connection resets ----------------------------------------------
+
+    def test_connection_errors_are_not_reported(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            for exc in (ConnectionResetError(54, "reset"), BrokenPipeError(32, "pipe"),
+                        ConnectionAbortedError(53, "aborted"), TimeoutError("timed out")):
+                try:
+                    raise exc
+                except OSError:
+                    self.server.handle_error(None, ("127.0.0.1", 1))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_unexpected_handler_errors_are_still_reported(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                self.server.handle_error(None, ("127.0.0.1", 1))
+        self.assertIn("RuntimeError: boom", err.getvalue())
+
+    def test_aborted_media_connections_print_no_traceback(self):
+        item = self.item("clip.mp4")
+        port = self.server.server_address[1]
+        err = io.StringIO()
+
+        def reset(payload, read_bytes=0):
+            conn = socket.create_connection(("127.0.0.1", port))
+            conn.sendall(payload)
+            if read_bytes:
+                conn.recv(read_bytes)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+
+        with contextlib.redirect_stderr(err):
+            # A finished keep-alive request followed by a reset, like a browser dropping an idle connection.
+            reset(b"GET /api/status HTTP/1.1\r\nHost: x\r\n\r\n", read_bytes=4096)
+            # A range request reset mid-body, like the <video> element aborting a probe.
+            reset(f"GET /api/media/{item['id']} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\n\r\n".encode(),
+                  read_bytes=16)
+            reset(f"GET /api/media/{item['id']} HTTP/1.1\r\nHost: x\r\nRange: bytes=0-1\r\n\r\n".encode(),
+                  read_bytes=8)
+            time.sleep(0.5)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.get("/api/status")[0], 200)
 
 
 if __name__ == "__main__":

@@ -270,15 +270,21 @@ class Library:
 
     # ---- queries --------------------------------------------------------
 
-    def query(self, q: str = "", sort: str = "newest") -> list[dict]:
+    def query(self, q: str = "", sort: str = "newest", kind: str = "all") -> list[dict]:
         order = SORTS.get(sort, SORTS["newest"])
-        sql = f"SELECT {COLUMNS} FROM items"
+        where: list[str] = []
         params: list = []
         q = (q or "").strip()
         if q:
             escaped = q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            sql += " WHERE lower(name) LIKE ? ESCAPE '\\'"
+            where.append("lower(name) LIKE ? ESCAPE '\\'")
             params.append(f"%{escaped}%")
+        if kind in ("image", "video"):
+            where.append("kind = ?")
+            params.append(kind)
+        sql = f"SELECT {COLUMNS} FROM items"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
         sql += f" ORDER BY {order}"
         with self._lock:
             return [dict(row) for row in self._conn.execute(sql, params)]

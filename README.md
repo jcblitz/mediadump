@@ -20,7 +20,7 @@ The browser opens at <http://127.0.0.1:8765>. Subfolders are included automatica
 | --- | --- | --- |
 | `--root PATH` | (required) | Folder to scan, recursively |
 | `--port N` | `8765` | Port on 127.0.0.1 |
-| `--cache PATH` | `~/.cache/quick-imageview` | Where the index and thumbnails are stored |
+| `--cache PATH` | `<root>/.quick-imageview` | Where the index and thumbnails are stored (a hidden folder inside the library folder, so the cache travels with it) |
 | `--no-open` | off | Don't open the browser automatically |
 
 The server only listens on `127.0.0.1`, so it is not reachable from other machines.

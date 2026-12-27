@@ -15,7 +15,8 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import (image_dims, make_heic, make_image, make_video, start_server)
-from server import CONTENT_TYPES, parse_range
+from server import (CONTENT_TYPES, Jobs, ViewerHTTPServer, default_cache_dir,
+                    main, parse_range)
 
 JPEG_MAGIC = b"\xff\xd8"
 
@@ -666,6 +667,64 @@ class OrganizeServerTest(unittest.TestCase):
                        'id="name-dialog"', 'id="move-dialog"', 'id="folder-list"',
                        'id="toast"']:
             self.assertIn(marker, html)
+
+
+class CacheDefaultTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="qiv-cache-"))
+        self.root = self.tmp / "media"
+        self.root.mkdir()
+        make_image(self.root / "a.jpg")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_main(self, argv):
+        captured = {}
+
+        def fake_serve(httpd):
+            captured["app"] = httpd.app
+
+        with mock.patch.object(Jobs, "start_scan", lambda jobs: True), \
+                mock.patch.object(ViewerHTTPServer, "serve_forever", fake_serve):
+            main(argv)
+        return captured["app"]
+
+    def test_cache_defaults_to_hidden_folder_in_root(self):
+        app = self.run_main(["--root", str(self.root), "--no-open", "--port", "0"])
+
+        self.assertEqual(app.library.cache_dir, self.root / ".quick-imageview")
+        self.assertTrue((self.root / ".quick-imageview" / "index.db").is_file())
+        self.assertTrue((self.root / ".quick-imageview" / "thumbs").is_dir())
+
+    def test_cache_flag_overrides_default(self):
+        custom = self.tmp / "elsewhere"
+        app = self.run_main(["--root", str(self.root), "--cache", str(custom),
+                             "--no-open", "--port", "0"])
+
+        self.assertEqual(app.library.cache_dir, custom)
+        self.assertTrue((custom / "index.db").is_file())
+        self.assertFalse((self.root / ".quick-imageview").exists())
+
+    def test_hidden_cache_folder_is_not_indexed(self):
+        cache = default_cache_dir(self.root)
+        server_, app, _ = start_server(self.root, cache)
+        try:
+            app.jobs.start_scan()
+            self.assertTrue(app.jobs.wait(30))
+            self.assertEqual(app.library.count(), 1)
+            item = app.library.query()[0]
+            thumb = app.thumbs.ensure_thumb(self.root / item["rel_path"], item)
+            self.assertTrue(thumb.is_file())
+            self.assertTrue(thumb.is_relative_to(cache / "thumbs"))
+
+            app.jobs.start_scan()
+            self.assertTrue(app.jobs.wait(30))
+            self.assertEqual([i["rel_path"] for i in app.library.query()], ["a.jpg"])
+        finally:
+            server_.shutdown()
+            server_.server_close()
+            app.close()
 
 
 if __name__ == "__main__":

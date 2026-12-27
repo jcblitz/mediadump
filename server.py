@@ -403,6 +403,11 @@ class ViewerHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def default_cache_dir(root: Path) -> Path:
+    """Cache lives in a hidden folder inside the library so it travels with it."""
+    return Path(root) / ".quick-imageview"
+
+
 def make_server(root: Path, cache_dir: Path, port: int = 8765,
                 host: str = "127.0.0.1") -> ViewerHTTPServer:
     return ViewerHTTPServer((host, port), App(root, cache_dir))
@@ -415,15 +420,17 @@ def main(argv=None) -> None:
                         help="folder to scan (subfolders included)")
     parser.add_argument("--port", type=int, default=8765,
                         help="port on 127.0.0.1 (default: 8765)")
-    parser.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "quick-imageview",
-                        help="where the index and thumbnails are stored")
+    parser.add_argument("--cache", type=Path, default=None,
+                        help="where the index and thumbnails are stored "
+                             "(default: <root>/.quick-imageview)")
     parser.add_argument("--no-open", action="store_true",
                         help="do not open the browser automatically")
     args = parser.parse_args(argv)
     if not args.root.is_dir():
         parser.error(f"--root is not a directory: {args.root}")
+    cache_dir = args.cache or default_cache_dir(args.root)
     try:
-        server = make_server(args.root, args.cache, args.port)
+        server = make_server(args.root, cache_dir, args.port)
     except OSError as exc:
         sys.exit(f"quick-imageview: cannot listen on 127.0.0.1:{args.port}: {exc}")
 

@@ -11,11 +11,14 @@
 <header class="topbar">
   <div class="topbar-row">
     <div class="brand">quick-imageview <span id="count" class="count"></span></div>
-    <input id="search" class="search" type="search" placeholder="Search filenames" aria-label="Search filenames" autocomplete="off" spellcheck="false">
+    <input id="search" class="search" type="search" placeholder="Search names and folders" aria-label="Search names and folders" autocomplete="off" spellcheck="false">
     <select id="filter" class="filter" aria-label="Show">
       <option value="all">Everything</option>
       <option value="image">Images only</option>
       <option value="video">Videos only</option>
+    </select>
+    <select id="folder" class="filter" aria-label="Folder">
+      <option value="">All folders</option>
     </select>
     <select id="sort" class="sort" aria-label="Sort order">
       <option value="newest">Newest first</option>
@@ -28,9 +31,20 @@
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="1" y="1" width="13" height="13" rx="1" fill="currentColor"/></svg>
     </label>
     <div class="actions">
+      <button id="select" type="button" aria-pressed="false" title="Select multiple items to rename or move">Select</button>
+      <button id="undo" type="button" title="Undo the last rename or move" hidden>Undo</button>
       <button id="rescan" type="button" title="Look for new, changed, or removed files">Rescan</button>
       <button id="rebuild" type="button" title="Clear cached thumbnails and generate them again">Rebuild thumbnails</button>
     </div>
+  </div>
+  <div id="selbar" class="selbar" hidden>
+    <span id="sel-count" class="sel-count">0 selected</span>
+    <button id="sel-all" type="button">Select all</button>
+    <button id="sel-none" type="button">Clear</button>
+    <span class="spacer"></span>
+    <button id="sel-name" type="button" disabled>Name…</button>
+    <button id="sel-move" type="button" disabled>Move…</button>
+    <button id="sel-done" type="button">Done</button>
   </div>
   <div id="status" class="status" hidden>
     <div class="bar"><div id="bar-fill"></div></div>
@@ -49,10 +63,58 @@
   <div id="lb-stage" class="lb-stage"></div>
   <button id="lb-next" class="lb-btn lb-nav lb-next" type="button" aria-label="Next (right arrow)">›</button>
   <div class="lb-footer">
-    <div id="lb-name" class="lb-name"></div>
+    <div id="lb-title" class="lb-title">
+      <div id="lb-name" class="lb-name"></div>
+      <button id="lb-rename" class="lb-action" type="button" title="Rename (R)">Rename</button>
+      <button id="lb-move" class="lb-action" type="button" title="Move to a folder">Move…</button>
+    </div>
+    <form id="rename-form" class="rename-form" hidden>
+      <div class="rename-row">
+        <input id="rename-input" class="rename-input" type="text" maxlength="200" autocomplete="off" spellcheck="false" aria-label="New name">
+        <span id="rename-ext" class="rename-ext"></span>
+        <button id="rename-save" type="submit" class="btn-primary">Save</button>
+        <button id="rename-cancel" type="button" class="btn-secondary">Cancel</button>
+      </div>
+      <div class="rename-hint">Saves as: <span id="rename-preview"></span></div>
+      <label id="rename-companions-row" class="check" hidden><input id="rename-companions" type="checkbox" checked> <span id="rename-companions-text"></span></label>
+      <div id="rename-error" class="form-error" hidden></div>
+    </form>
     <div id="lb-meta" class="lb-meta"></div>
   </div>
 </div>
+
+<div id="name-dialog" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="name-title">
+  <form id="name-form" class="modal-card">
+    <h2 id="name-title" class="modal-title">Name selected items</h2>
+    <label class="field-label" for="name-base">Base name — numbers are added automatically</label>
+    <input id="name-base" class="text-input" type="text" maxlength="180" autocomplete="off" spellcheck="false" placeholder="e.g. White Sandy Beach, Summer">
+    <div class="rename-hint">First name: <span id="name-sample"></span></div>
+    <label class="check"><input id="name-companions" type="checkbox" checked> Also rename companion files with the same base name</label>
+    <div id="name-plan" class="plan" hidden></div>
+    <div id="name-error" class="form-error" hidden></div>
+    <div class="modal-actions">
+      <button type="button" class="btn-secondary" data-close>Cancel</button>
+      <button type="submit" id="name-apply" class="btn-primary" disabled>Rename</button>
+    </div>
+  </form>
+</div>
+
+<div id="move-dialog" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="move-title">
+  <form id="move-form" class="modal-card">
+    <h2 id="move-title" class="modal-title">Move to folder</h2>
+    <label class="field-label" for="move-folder">Folder inside the library — new folders are created. Leave empty for the top level.</label>
+    <input id="move-folder" class="text-input" type="text" list="folder-list" autocomplete="off" spellcheck="false" placeholder="e.g. Travel/2024">
+    <datalist id="folder-list"></datalist>
+    <label id="move-companions-row" class="check"><input id="move-companions" type="checkbox" checked> <span id="move-companions-text">Also move companion files with the same base name</span></label>
+    <div id="move-error" class="form-error" hidden></div>
+    <div class="modal-actions">
+      <button type="button" class="btn-secondary" data-close>Cancel</button>
+      <button type="submit" id="move-apply" class="btn-primary">Move</button>
+    </div>
+  </form>
+</div>
+
+<div id="toast" class="toast" hidden></div>
 
 <script src="/app.js"></script>
 </body>

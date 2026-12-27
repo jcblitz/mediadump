@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from library import Library
+from library import Library, OrganizeError
 from thumbs import ThumbError, Thumbnails
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -99,8 +99,9 @@ class Jobs:
 
     def _scan(self) -> None:
         try:
-            self.library.scan(on_progress=lambda d, t: self._update(scan_done=d, scan_total=t))
-            self.thumbs.cleanup(self.library.keys())
+            with self.library.fs_lock:
+                self.library.scan(on_progress=lambda d, t: self._update(scan_done=d, scan_total=t))
+                self.thumbs.cleanup(self.library.keys())
         except Exception as exc:
             self._update(error=str(exc))
         finally:
@@ -116,8 +117,9 @@ class Jobs:
 
     def _rebuild(self, items: list[dict]) -> None:
         try:
-            self.thumbs.rebuild(self.library.root, items,
-                                on_progress=lambda d, t: self._update(thumbs_done=d, thumbs_total=t))
+            with self.library.fs_lock:
+                self.thumbs.rebuild(self.library.root, items,
+                                    on_progress=lambda d, t: self._update(thumbs_done=d, thumbs_total=t))
         except Exception as exc:
             self._update(error=str(exc))
         finally:
@@ -171,6 +173,7 @@ class Handler(BaseHTTPRequestHandler):
     def _status(self) -> dict:
         return {**self.app.jobs.snapshot(),
                 "item_count": self.app.library.count(),
+                "undo_count": self.app.library.undo_count(),
                 "root": str(self.app.library.root)}
 
     # ---- GET ------------------------------------------------------------
@@ -190,8 +193,17 @@ class Handler(BaseHTTPRequestHandler):
             q = (query.get("q") or [""])[0]
             sort = (query.get("sort") or ["newest"])[0]
             kind = (query.get("kind") or ["all"])[0]
-            self._send_json({"items": self.app.library.query(q, sort, kind),
-                             "total": self.app.library.count()})
+            folder = (query.get("folder") or [""])[0]
+            self._send_json({"items": self.app.library.query(q, sort, kind, folder),
+                             "total": self.app.library.count(),
+                             "folders": self.app.library.folders()})
+        elif path.startswith("/api/items/") and path.endswith("/companions"):
+            tail = path[len("/api/items/"):-len("/companions")]
+            item = self._item_from_tail(tail)
+            if item is None:
+                self._send_json({"error": "not found"}, 404)
+            else:
+                self._send_json({"files": self.app.library.companions(item["rel_path"])})
         elif path.startswith("/api/thumb/"):
             self._serve_generated(path[len("/api/thumb/"):], preview=False)
         elif path.startswith("/api/preview/"):
@@ -287,21 +299,92 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            if length > 0:
-                self.rfile.read(length)
+            body = self.rfile.read(length) if length > 0 else b""
             path = urlsplit(self.path).path
             if path == "/api/rescan":
-                started = self.app.jobs.start_scan()
-            elif path == "/api/thumbs/rebuild":
-                started = self.app.jobs.start_rebuild()
-            else:
-                return self._send_json({"error": "not found"}, 404)
-            if started:
-                self._send_json(self._status(), 202)
-            else:
-                self._send_json({"error": "busy", **self._status()}, 409)
+                return self._job_response(self.app.jobs.start_scan())
+            if path == "/api/thumbs/rebuild":
+                return self._job_response(self.app.jobs.start_rebuild())
+            try:
+                data = json.loads(body) if body.strip() else {}
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return self._send_json({"error": "invalid JSON"}, 400)
+            if not isinstance(data, dict):
+                return self._send_json({"error": "invalid JSON"}, 400)
+            if path == "/api/organize/undo":
+                return self._organize(lambda: self.app.library.undo_last())
+            if path == "/api/organize/rename":
+                return self._organize_bulk_rename(data)
+            if path == "/api/organize/move":
+                return self._organize_bulk_move(data)
+            parts = path.split("/")
+            if len(parts) == 5 and parts[:3] == ["", "api", "items"] and parts[4] in ("rename", "move"):
+                item = self._item_from_tail(parts[3])
+                if item is None:
+                    return self._send_json({"error": "not found"}, 404)
+                include = self._companions_flag(data)
+                if parts[4] == "rename":
+                    name = data.get("name")
+                    if not isinstance(name, str):
+                        return self._send_json({"error": "name must be text"}, 400)
+                    return self._organize(
+                        lambda: self.app.library.rename_item(item["id"], name, include))
+                folder = data.get("folder", "")
+                if not isinstance(folder, str):
+                    return self._send_json({"error": "folder must be text"}, 400)
+                return self._organize(
+                    lambda: self.app.library.move_item(item["id"], folder, include))
+            self._send_json({"error": "not found"}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _job_response(self, started: bool) -> None:
+        if started:
+            self._send_json(self._status(), 202)
+        else:
+            self._send_json({"error": "busy", **self._status()}, 409)
+
+    @staticmethod
+    def _companions_flag(data: dict) -> bool:
+        return data.get("companions", True) is not False
+
+    def _organize(self, action) -> None:
+        try:
+            files = action()
+        except OrganizeError as exc:
+            return self._send_json({"error": str(exc), **exc.extra}, exc.status)
+        self._send_json({"files": files})
+
+    def _organize_ids(self, data: dict) -> list[int] | None:
+        ids = data.get("ids")
+        if (not isinstance(ids, list) or not ids
+                or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids)):
+            self._send_json({"error": "ids must be a non-empty list of item ids"}, 400)
+            return None
+        return ids
+
+    def _organize_bulk_rename(self, data: dict) -> None:
+        ids = self._organize_ids(data)
+        if ids is None:
+            return
+        base = data.get("base")
+        if not isinstance(base, str):
+            return self._send_json({"error": "base must be text"}, 400)
+        include = self._companions_flag(data)
+        library = self.app.library
+        if data.get("dry_run") is True:
+            return self._organize(lambda: library.plan_rename_many(ids, base, include))
+        self._organize(lambda: library.rename_many(ids, base, include))
+
+    def _organize_bulk_move(self, data: dict) -> None:
+        ids = self._organize_ids(data)
+        if ids is None:
+            return
+        folder = data.get("folder", "")
+        if not isinstance(folder, str):
+            return self._send_json({"error": "folder must be text"}, 400)
+        include = self._companions_flag(data)
+        self._organize(lambda: self.app.library.move_many(ids, folder, include))
 
 
 class ViewerHTTPServer(ThreadingHTTPServer):

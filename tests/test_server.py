@@ -446,5 +446,227 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.get("/api/status")[0], 200)
 
 
+class OrganizeServerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="qiv-srv-org-"))
+        self.root = self.tmp / "media"
+        self.root.mkdir()
+        self.cache = self.tmp / "cache"
+        make_image(self.root / "one.jpg", 80, 60)
+        make_image(self.root / "two.jpg", 80, 60)
+        make_image(self.root / "sub" / "three.jpg", 50, 50)
+        self.server, self.app, self.base = start_server(self.root, self.cache)
+        self.app.jobs.start_scan()
+        self.assertTrue(self.app.jobs.wait(30))
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def request(self, path, method="GET", headers=None, data=None):
+        req = urllib.request.Request(self.base + path, method=method,
+                                     headers=headers or {}, data=data)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, dict(exc.headers), exc.read()
+            finally:
+                exc.close()
+
+    def get(self, path):
+        return self.request(path)
+
+    def post(self, path):
+        return self.request(path, method="POST", data=b"")
+
+    def post_json(self, path, payload):
+        return self.request(path, method="POST",
+                            headers={"Content-Type": "application/json"},
+                            data=json.dumps(payload).encode())
+
+    def json_get(self, path):
+        status, _, body = self.get(path)
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def status(self):
+        return self.json_get("/api/status")
+
+    def items(self, **params):
+        query = "&".join(f"{k}={v}" for k, v in params.items())
+        return self.json_get("/api/items" + (f"?{query}" if query else ""))
+
+    def item(self, name):
+        return next(i for i in self.items()["items"] if i["name"] == name)
+
+    def names(self):
+        return sorted(i["name"] for i in self.items()["items"])
+
+    def rescan(self):
+        self.assertEqual(self.post("/api/rescan")[0], 202)
+        self.assertTrue(self.app.jobs.wait(30))
+
+    def test_rename_and_undo_endpoints(self):
+        self.assertEqual(self.status()["undo_count"], 0)
+        one = self.item("one.jpg")
+
+        status, _, body = self.post_json(f"/api/items/{one['id']}/rename", {"name": "White Beach"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"files": [{"from": "one.jpg", "to": "white-beach.jpg"}]})
+        after = self.item("white-beach.jpg")
+        self.assertEqual(after["id"], one["id"])
+        self.assertEqual(after["thumb_key"], one["thumb_key"])
+        self.assertEqual(self.status()["undo_count"], 1)
+        self.assertEqual(self.get(f"/api/thumb/{one['id']}")[0], 200)
+
+        status, _, body = self.post("/api/organize/undo")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["files"],
+                         [{"from": "white-beach.jpg", "to": "one.jpg"}])
+        self.assertEqual(self.item("one.jpg")["id"], one["id"])
+        self.assertEqual(self.status()["undo_count"], 0)
+        self.assertEqual(self.post("/api/organize/undo")[0], 404)
+
+    def test_rename_conflict_validation_and_unknown(self):
+        one, two = self.item("one.jpg"), self.item("two.jpg")
+
+        status, _, body = self.post_json(f"/api/items/{two['id']}/rename", {"name": "ONE"})
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["suggested"], "one-2")
+
+        self.assertEqual(self.post_json(f"/api/items/{one['id']}/rename", {"name": "!!!"})[0], 400)
+        self.assertEqual(self.post_json(f"/api/items/{one['id']}/rename", {"name": 5})[0], 400)
+        self.assertEqual(self.post_json(f"/api/items/{one['id']}/rename", {})[0], 400)
+        self.assertEqual(self.post_json("/api/items/999/rename", {"name": "x"})[0], 404)
+        self.assertEqual(self.post_json("/api/items/abc/rename", {"name": "x"})[0], 404)
+        status, _, _ = self.request(f"/api/items/{one['id']}/rename", method="POST",
+                                    headers={"Content-Type": "application/json"}, data=b"{oops")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.names(), ["one.jpg", "three.jpg", "two.jpg"])
+        self.assertEqual(self.status()["undo_count"], 0)
+
+    def test_move_endpoints(self):
+        one, two = self.item("one.jpg"), self.item("two.jpg")
+
+        status, _, body = self.post_json(f"/api/items/{one['id']}/move", {"folder": "Travel/2024"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["files"],
+                         [{"from": "one.jpg", "to": "Travel/2024/one.jpg"}])
+        self.assertIn("Travel/2024", self.items()["folders"])
+        self.assertEqual([i["name"] for i in self.items(folder="Travel/2024")["items"]], ["one.jpg"])
+        self.assertEqual([i["name"] for i in self.items(q="travel")["items"]], ["one.jpg"])
+
+        status, _, body = self.post_json("/api/organize/move", {"ids": [two["id"]], "folder": "Trip"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["files"], [{"from": "two.jpg", "to": "Trip/two.jpg"}])
+
+        make_image(self.root / "elsewhere" / "one.jpg", 80, 60)
+        self.rescan()
+        elsewhere = next(i for i in self.items()["items"] if i["rel_path"] == "elsewhere/one.jpg")
+        status, _, body = self.post_json("/api/organize/move",
+                                         {"ids": [elsewhere["id"]], "folder": "Travel/2024"})
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["conflicts"], ["one.jpg"])
+        self.assertTrue((self.root / "elsewhere" / "one.jpg").is_file())
+
+        self.assertEqual(self.post_json("/api/organize/move",
+                                        {"ids": [one["id"]], "folder": "../x"})[0], 400)
+        self.assertEqual(self.post_json("/api/organize/move",
+                                        {"ids": [one["id"]], "folder": "Travel/2024"})[0], 400)
+
+    def test_bulk_rename_dry_run_apply_and_undo(self):
+        one, two = self.item("one.jpg"), self.item("two.jpg")
+        payload = {"ids": [two["id"], one["id"]], "base": "Beach Days"}
+
+        status, _, body = self.post_json("/api/organize/rename", {**payload, "dry_run": True})
+
+        self.assertEqual(status, 200)
+        plan = json.loads(body)["files"]
+        self.assertEqual(plan, [
+            {"from": "two.jpg", "to": "beach-days-01.jpg"},
+            {"from": "one.jpg", "to": "beach-days-02.jpg"},
+        ])
+        self.assertEqual(self.names(), ["one.jpg", "three.jpg", "two.jpg"])
+
+        status, _, body = self.post_json("/api/organize/rename", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["files"], plan)
+        self.assertEqual(self.names(),
+                         ["beach-days-01.jpg", "beach-days-02.jpg", "three.jpg"])
+        self.assertEqual(self.status()["undo_count"], 2)
+
+        self.assertEqual(self.post("/api/organize/undo")[0], 200)
+        self.assertEqual(self.names(), ["one.jpg", "three.jpg", "two.jpg"])
+
+        self.assertEqual(self.post_json("/api/organize/rename",
+                                        {"ids": [], "base": "x"})[0], 400)
+        self.assertEqual(self.post_json("/api/organize/rename",
+                                        {"ids": ["1"], "base": "x"})[0], 400)
+        self.assertEqual(self.post_json("/api/organize/rename",
+                                        {"ids": [one["id"]]})[0], 400)
+        self.assertEqual(self.post_json("/api/organize/rename",
+                                        {"ids": [one["id"]], "base": "!!!"})[0], 400)
+
+    def test_companions_endpoint(self):
+        one = self.item("one.jpg")
+        (self.root / "one.AAE").write_text("<aae/>")
+        make_image(self.root / "one.png", 40, 30)
+
+        data = self.json_get(f"/api/items/{one['id']}/companions")
+
+        self.assertEqual(data["files"], ["one.AAE", "one.png"])
+        self.assertEqual(self.get("/api/items/999/companions")[0], 404)
+        self.assertEqual(self.get("/api/items/abc/companions")[0], 404)
+
+    def test_items_folder_filter_and_folders(self):
+        data = self.items()
+        self.assertEqual(data["folders"], ["sub"])
+        self.assertEqual([i["name"] for i in self.items(folder="sub")["items"]], ["three.jpg"])
+        self.assertEqual(self.items(folder="Travel")["items"], [])
+        self.assertEqual(self.items(folder="Travel")["total"], 3)
+        self.assertEqual([i["name"] for i in self.items(q="SUB")["items"]], ["three.jpg"])
+
+    def test_organize_is_busy_during_a_scan(self):
+        release = threading.Event()
+        entered = threading.Event()
+        real_scan = self.app.library.scan
+
+        def slow_scan(on_progress=None):
+            entered.set()
+            release.wait(15)
+            return real_scan(on_progress=on_progress)
+
+        one = self.item("one.jpg")
+        with mock.patch.object(self.app.library, "scan", side_effect=slow_scan):
+            self.assertEqual(self.post("/api/rescan")[0], 202)
+            self.assertTrue(entered.wait(5))
+            status, _, body = self.post_json(f"/api/items/{one['id']}/rename", {"name": "beach"})
+            self.assertEqual(status, 409)
+            self.assertEqual(json.loads(body)["error"], "busy")
+            self.assertEqual(self.post("/api/organize/undo")[0], 409)
+            release.set()
+            self.assertTrue(self.app.jobs.wait(30))
+        self.assertTrue((self.root / "one.jpg").is_file())
+        self.assertEqual(self.post_json(f"/api/items/{one['id']}/rename",
+                                        {"name": "beach"})[0], 200)
+
+    def test_static_organize_controls(self):
+        status, _, body = self.get("/")
+        self.assertEqual(status, 200)
+        html = body.decode()
+        for marker in ['id="folder"', 'id="select"', 'id="undo"', 'id="selbar"',
+                       'id="lb-rename"', 'id="lb-move"', 'id="rename-form"',
+                       'id="name-dialog"', 'id="move-dialog"', 'id="folder-list"',
+                       'id="toast"']:
+            self.assertIn(marker, html)
+
+
 if __name__ == "__main__":
     unittest.main()
